@@ -3,6 +3,7 @@ package coupon
 import (
 	"context"
 	"e-commerce/internal/model"
+	"e-commerce/internal/pkg/database"
 	"e-commerce/pkg/clog"
 	"e-commerce/pkg/errno"
 	"errors"
@@ -120,21 +121,26 @@ func (s *Service) GrantCoupon(ctx context.Context, param GrantCouponParam) (uc *
 		return nil, fmt.Errorf("该优惠券每人限领 %d 张", template.PerUserLimit)
 	}
 
-	if err := s.repo.DeductRemainingQty(ctx, param.TemplateID); err != nil {
-		if errors.Is(err, ErrCouponOutOfStock) {
-			errCode = couponOpErrStockEmpty
-		}
-		return nil, err
-	}
-
 	uc = &model.UserCoupon{
 		UserID:     param.UserID,
 		TemplateID: param.TemplateID,
 		Status:     model.UserCouponStatusUnused,
 		ExpireTime: template.EndTime,
 	}
-	if err = s.repo.CreateUserCoupon(ctx, uc); err != nil {
-		return nil, fmt.Errorf("创建用户券失败: %w", err)
+	err = database.ExecuteTransaction(ctx, s.db, func(txCtx context.Context) error {
+		if err := s.repo.DeductRemainingQty(txCtx, param.TemplateID); err != nil {
+			if errors.Is(err, ErrCouponOutOfStock) {
+				errCode = couponOpErrStockEmpty
+			}
+			return err
+		}
+		if err := s.repo.CreateUserCoupon(txCtx, uc); err != nil {
+			return fmt.Errorf("创建用户券失败: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	clog.L(ctx).Info("优惠券发放成功",
