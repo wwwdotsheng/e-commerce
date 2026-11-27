@@ -36,7 +36,8 @@ func doLogin(email, password string) (*httptest.ResponseRecorder, Response) {
 
 	var resp Response
 	_ = json.Unmarshal(w.Body.Bytes(), &resp)
-	fmt.Fprintf(GinkgoWriter, "%s", w.Body.String())
+	// Never write response bodies or headers: Ginkgo captures them in JUnit too.
+	fmt.Fprintf(GinkgoWriter, "login response: HTTP %d, business code %s\n", w.Code, resp.Code)
 	return w, resp
 }
 
@@ -90,8 +91,8 @@ var _ = Describe("AuthApi", Ordered, func() {
 		getRedisField := func(field string) string {
 			return testRedis.HGet(ctx, fmt.Sprintf("ident:sess:%s", result[0]), field).Val()
 		}
-		Expect(loginData.AccessToken).To(Equal(getRedisField("at")))
-		Expect(loginData.RefreshToken).To(Equal(getRedisField("rt")))
+		Expect(loginData.AccessToken == getRedisField("at")).To(BeTrue(), "access token must match Redis session")
+		Expect(loginData.RefreshToken == getRedisField("rt")).To(BeTrue(), "refresh token must match Redis session")
 		accessToken = loginData.AccessToken
 		refreshToken = loginData.RefreshToken
 	})
@@ -123,7 +124,7 @@ var _ = Describe("AuthApi", Ordered, func() {
 		Expect(resp.Code).To(Equal(errno.OK.FullCode()))
 
 		Expect(data["access_token"]).NotTo(BeEmpty())
-		Expect(data["access_token"]).NotTo(Equal(accessToken))
+		Expect(data["access_token"] == accessToken).To(BeFalse(), "access token must rotate")
 
 		ctx := context.Background()
 		sessions := testRedis.SMembers(ctx, fmt.Sprintf("ident:u_sess:%s", insertUserId)).Val()
@@ -131,7 +132,7 @@ var _ = Describe("AuthApi", Ordered, func() {
 		Expect(len(sessions)).To(Equal(1))
 
 		currentAt := testRedis.HGet(ctx, fmt.Sprintf("ident:sess:%s", sessions[0]), "at").Val()
-		Expect(currentAt).To(Equal(data["access_token"]))
+		Expect(currentAt == data["access_token"]).To(BeTrue(), "rotated access token must match Redis session")
 
 		accessToken = data["access_token"]
 	})
@@ -153,7 +154,7 @@ var _ = Describe("AuthApi", Ordered, func() {
 		Expect(resp.Code).To(Equal(errno.OK.FullCode()))
 
 		Expect(data["refresh_token"]).NotTo(BeEmpty())
-		Expect(data["refresh_token"]).NotTo(Equal(refreshToken))
+		Expect(data["refresh_token"] == refreshToken).To(BeFalse(), "refresh token must rotate")
 
 		ctx := context.Background()
 		sessions := testRedis.SMembers(ctx, fmt.Sprintf("ident:u_sess:%s", insertUserId)).Val()
@@ -161,7 +162,7 @@ var _ = Describe("AuthApi", Ordered, func() {
 		Expect(len(sessions)).To(Equal(1))
 
 		currentAt := testRedis.HGet(ctx, fmt.Sprintf("ident:sess:%s", sessions[0]), "rt").Val()
-		Expect(currentAt).To(Equal(data["refresh_token"]))
+		Expect(currentAt == data["refresh_token"]).To(BeTrue(), "rotated refresh token must match Redis session")
 
 		refreshToken = data["refresh_token"]
 	})

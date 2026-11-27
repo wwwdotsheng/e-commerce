@@ -63,7 +63,8 @@ unit:
     - go version
     - go mod download
     - go vet ./...
-    - go test -race ./internal/app ./internal/auth ./internal/config ./internal/order
+    # Tests under internal/ and pkg/ are isolated unit tests; ./tests owns Testcontainers.
+    - go test -race ./internal/... ./pkg/...
 
 # ─────────────────────────────────────────────────────────────
 # 2. 集成测试（testcontainers 起 PG/Redis/RabbitMQ）
@@ -75,19 +76,26 @@ integration:
   interruptible: true
   script:
     - go mod download
-    - go install github.com/onsi/ginkgo/v2/ginkgo
+    # Build against this project's go.mod/go.sum, without @latest or a stale global CLI.
+    - mkdir -p .cache/bin
+    - go build -o .cache/bin/ginkgo github.com/onsi/ginkgo/v2/ginkgo
+    - .cache/bin/ginkgo version
     # The integration suite applies versioned SQL from migrations/ to a disposable
     # PostgreSQL container before exercising the API.
-    # --vv prints every spec (including passing ones) so the Chinese titles are
-    # visible in the job log, not only in the JUnit report tab.
+    # Default reporter keeps suite duration/counts and failure details.
+    # CI_GINKGO_VERBOSE=true adds passing spec titles and safe GinkgoWriter diagnostics.
     - |
+      set --
+      if [ "${CI_GINKGO_VERBOSE:-false}" = "true" ]; then
+        set -- -v
+      fi
       APP_AUTH_TOKEN_SECRET=ci-only-token-secret \
       IMAGE_REPOSITORY="${REGISTRY_PREFIX}" \
       APP_OTEL_ENABLED=false \
       APP_LOG_CONSOLE_LEVEL=error \
       APP_DATABASE_LOG_LEVEL=error \
       CONFIG_PATH=../configs/config.yaml \
-      "$(go env GOPATH)/bin/ginkgo" --race --randomize-all --vv --junit-report=integration.xml --output-dir=test-results ./tests
+      .cache/bin/ginkgo --race --randomize-all --no-color --trace "$@" --junit-report=integration.xml --output-dir=test-results ./tests
   artifacts:
     when: always
     paths:
