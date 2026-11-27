@@ -7,7 +7,6 @@ import (
 	"e-commerce/internal/pkg/database"
 	"e-commerce/internal/product"
 	"e-commerce/internal/wallet"
-	"e-commerce/pkg/clog"
 	"e-commerce/pkg/errno"
 	"errors"
 	"fmt"
@@ -15,11 +14,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
-	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
-
-var errOrderTimeoutRequeueFailed = errors.New("order timeout requeue failed")
 
 type Service struct {
 	db          *gorm.DB
@@ -46,7 +42,6 @@ func (svc *Service) CreateOrder(ctx context.Context, userID uuid.UUID, param Cre
 	}()
 
 	var order *model.Order
-	replay := false
 	orderID, idErr := uuid.NewV7()
 	if idErr != nil {
 		return idErr
@@ -77,7 +72,6 @@ func (svc *Service) CreateOrder(ctx context.Context, userID uuid.UUID, param Cre
 		// Product locking serializes replays before inventory/coupon validation.
 		existing, lookupErr := svc.repo.FindByIdempotencyKey(ctx, param.IdempotencyKey)
 		if lookupErr == nil {
-			replay = true
 			return matches(existing)
 		}
 		if !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
@@ -125,7 +119,10 @@ func (svc *Service) CreateOrder(ctx context.Context, userID uuid.UUID, param Cre
 		}
 
 		discountAmount = discountAmount.Round(2)
-		now := time.Now()
+		now, err := svc.repo.DatabaseNow(ctx)
+		if err != nil {
+			return err
+		}
 		order = &model.Order{
 			PayableAmount:   calculatePayableAmount(p.Price, param.Quantity, discountAmount),
 			PaymentDeadline: now.Add(time.Duration(svc.repo.mqCfg.TTLMs) * time.Millisecond),
@@ -143,7 +140,10 @@ func (svc *Service) CreateOrder(ctx context.Context, userID uuid.UUID, param Cre
 			DiscountAmount: discountAmount,
 			IdempotencyKey: param.IdempotencyKey,
 		}
-		return svc.repo.CreateOrder(ctx, order)
+		if err := svc.repo.CreateOrder(ctx, order); err != nil {
+			return err
+		}
+		return svc.repo.CreateTimeoutOutbox(ctx, order)
 	})
 	if err != nil {
 		if errors.Is(err, repoErrOrderIdempotencyConflict) {
@@ -167,17 +167,6 @@ func (svc *Service) CreateOrder(ctx context.Context, userID uuid.UUID, param Cre
 		return err
 	}
 
-	if replay {
-		return nil
-	}
-	if err := svc.repo.PublishTimeoutMessage(ctx, order.ID); err != nil {
-		clog.L(ctx).Error("发送订单超时消息失败",
-			zap.String("order_id", order.ID.String()),
-			zap.Error(err),
-		)
-		errCode = orderCreateErrTimeoutSchedule
-		return fmt.Errorf("订单已创建但超时调度失败: %w", err)
-	}
 	return nil
 }
 
@@ -211,18 +200,17 @@ func (svc *Service) HandleOrderTimeout(ctx context.Context, orderID uuid.UUID) (
 	}()
 
 	// Closing, inventory restoration and coupon return must commit together.
-	var notDue *model.Order
 	err = database.ExecuteTransaction(ctx, svc.db, func(txCtx context.Context) error {
 		o, err := svc.repo.HandleOrderTimeout(txCtx, orderID)
 		if errors.Is(err, errOrderTimeoutNotDue) {
-			notDue = o
-			return nil
+			requeued = true
+			return svc.repo.RearmTimeoutOutbox(txCtx, o)
 		}
 		if err != nil {
 			return err
 		}
 		if o == nil {
-			return nil
+			return svc.repo.CompleteTimeoutOutbox(txCtx, orderID)
 		}
 		if err := svc.productRepo.RestoreOrderStock(txCtx, o.ProductId, o.Quantity); err != nil {
 			return err
@@ -232,19 +220,9 @@ func (svc *Service) HandleOrderTimeout(ctx context.Context, orderID uuid.UUID) (
 				return err
 			}
 		}
-		return nil
+		return svc.repo.CompleteTimeoutOutbox(txCtx, orderID)
 	})
-	if err != nil {
-		return err
-	}
-	if notDue != nil {
-		// 提前到达的消息重新投递到延迟队列，等截止时间过后再关闭，绝不提前关单。
-		if err := svc.repo.PublishTimeoutMessage(ctx, notDue.ID); err != nil {
-			return fmt.Errorf("%w: %v", errOrderTimeoutRequeueFailed, err)
-		}
-		requeued = true
-	}
-	return nil
+	return err
 }
 
 func (svc *Service) ListOrders(ctx context.Context, param ListOrdersParam) ([]*model.Order, int64, error) {
@@ -271,12 +249,15 @@ func (svc *Service) PayOrder(ctx context.Context, userID uuid.UUID, sessionID st
 		// 已支付订单的重复请求直接返回已有结果，不重复扣款。
 		if current.Status == model.OrderStatusPaid {
 			paid = current
-			return nil
+			return svc.repo.CompleteTimeoutOutbox(txCtx, current.ID)
 		}
 		if current.Status != model.OrderStatusProcessing {
 			return errno.ErrOrderPaymentStatusInvalid
 		}
-		now := time.Now()
+		now, err := svc.repo.DatabaseNow(txCtx)
+		if err != nil {
+			return err
+		}
 		if !now.Before(current.PaymentDeadline) {
 			return errno.ErrOrderPaymentExpired
 		}
@@ -293,6 +274,9 @@ func (svc *Service) PayOrder(ctx context.Context, userID uuid.UUID, sessionID st
 			}
 		}
 		if err := svc.repo.MarkOrderPaid(txCtx, current.ID, now); err != nil {
+			return err
+		}
+		if err := svc.repo.CompleteTimeoutOutbox(txCtx, current.ID); err != nil {
 			return err
 		}
 		persisted, err := svc.repo.GetOrderByID(txCtx, userID, orderID)

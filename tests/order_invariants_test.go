@@ -43,6 +43,12 @@ func invariantRequest(method, path, token string, body any) Response {
 	return resp
 }
 
+type observedTimeoutProcessor func(context.Context, uuid.UUID) error
+
+func (process observedTimeoutProcessor) HandleOrderTimeout(ctx context.Context, orderID uuid.UUID) error {
+	return process(ctx, orderID)
+}
+
 var _ = Describe("Order invariants", func() {
 	var buyer, other model.User
 	var p model.Product
@@ -76,6 +82,7 @@ var _ = Describe("Order invariants", func() {
 
 	AfterEach(func() {
 		// Only delete IDs created by this spec, never shared fixtures.
+		Expect(testDB.Exec("DELETE FROM order_timeout_outbox WHERE order_id IN (SELECT id FROM orders WHERE user_id IN ?)", []uuid.UUID{buyer.ID, other.ID}).Error).To(Succeed())
 		Expect(testDB.Where("user_id IN ?", []uuid.UUID{buyer.ID, other.ID}).Delete(&model.Order{}).Error).To(Succeed())
 		Expect(testDB.Where("product_id = ?", p.ID).Delete(&model.StockChangeLog{}).Error).To(Succeed())
 		Expect(testDB.Where("id = ?", p.ID).Delete(&model.Product{}).Error).To(Succeed())
@@ -267,7 +274,7 @@ var _ = Describe("Order invariants", func() {
 		Expect(used.Status).To(Equal(model.UserCouponStatusUsed))
 	})
 
-	It("提前的超时消息经 RabbitMQ 重投后到期自动关单", func() {
+	It("提前超时消息重新安排 Outbox 后到期自动关单", func() {
 		Expect(testDB.Model(&model.Product{}).Where("id = ?", p.ID).
 			Update("stock", 3).Error).To(Succeed())
 		o := model.Order{
@@ -280,6 +287,18 @@ var _ = Describe("Order invariants", func() {
 			IdempotencyKey:  uuid.NewString(),
 		}
 		Expect(testDB.Create(&o).Error).To(Succeed())
+		outboxRepo := order.NewRepository(testDB, mqCh, &testOrderMQConfig)
+		Expect(outboxRepo.CreateTimeoutOutbox(context.Background(), &o)).To(Succeed())
+		outboxPublisher := order.NewTimeoutPublisher(timeoutTestMQConfig(), testOrderMQConfig.ConsumerQueue)
+		defer outboxPublisher.Close()
+		workerCtx, stopWorker := context.WithCancel(context.Background())
+		var workerDone sync.WaitGroup
+		workerDone.Add(1)
+		go func() {
+			defer workerDone.Done()
+			order.NewTimeoutWorker(outboxRepo, outboxPublisher, nil).Run(workerCtx)
+		}()
+		defer func() { stopWorker(); workerDone.Wait() }()
 
 		consumerConn, err := amqp.Dial(testRabbitMQURL)
 		Expect(err).NotTo(HaveOccurred())
@@ -322,6 +341,70 @@ var _ = Describe("Order invariants", func() {
 		Expect(testDB.First(&stored, "id = ?", o.ID).Error).To(Succeed())
 		Expect(stored.ClosedAt).NotTo(BeNil())
 		Expect(stored.PaidAt).To(BeNil())
+		Expect(stock()).To(Equal(5))
+	})
+
+	It("提前消息没有延迟队列时通过 Outbox 恢复关单", func() {
+		Expect(testDB.Model(&model.Product{}).Where("id = ?", p.ID).Update("stock", 3).Error).To(Succeed())
+		o := model.Order{
+			ID: uuid.New(), UserID: buyer.ID, SellerID: other.ID, ProductId: p.ID,
+			Quantity: 2, SnapshotTitle: p.Name, SnapshotPrice: p.Price,
+			PayableAmount: p.Price.Mul(decimal.NewFromInt(2)),
+			Status:        model.OrderStatusProcessing, PaymentDeadline: time.Now().Add(time.Hour),
+			IdempotencyKey: uuid.NewString(),
+		}
+		Expect(testDB.Create(&o).Error).To(Succeed())
+
+		conn, err := amqp.Dial(testRabbitMQURL)
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { _ = conn.Close() }()
+		ch, err := conn.Channel()
+		Expect(err).NotTo(HaveOccurred())
+		cfg := testOrderMQConfig
+		prefix := "unroutable-timeout-" + uuid.NewString()
+		cfg.ConsumerQueue, cfg.DelayQueue = prefix+"-consumer", prefix+"-delay"
+		// Only the exclusive consumer queue exists, so the early republish is unroutable.
+		_, err = ch.QueueDeclare(cfg.ConsumerQueue, false, true, true, false, nil)
+		Expect(err).NotTo(HaveOccurred())
+		metrics, err := order.NewMetrics(otel.Meter("mq-invariants"))
+		Expect(err).NotTo(HaveOccurred())
+		repo := order.NewRepository(testDB, ch, &cfg)
+		Expect(repo.CreateTimeoutOutbox(context.Background(), &o)).To(Succeed())
+		svc := order.NewService(testDB, repo, product.NewRepository(testDB), coupon.NewRepository(testDB), wallet.NewRepository(testDB, testRedis), metrics)
+
+		firstAttempt := make(chan struct{})
+		var first sync.Once
+		processor := observedTimeoutProcessor(func(ctx context.Context, id uuid.UUID) error {
+			err := svc.HandleOrderTimeout(ctx, id)
+			first.Do(func() { close(firstAttempt) })
+			return err
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		Expect(order.NewMqHandler(processor).ListenTimeout(ctx, ch, cfg.ConsumerQueue)).To(Succeed())
+		Expect(ch.PublishWithContext(ctx, "", cfg.ConsumerQueue, false, false, amqp.Publishing{
+			Body: []byte(o.ID.String()),
+		})).To(Succeed())
+
+		Eventually(firstAttempt, 5*time.Second).Should(BeClosed(), "提前消息必须实际被消费")
+		Expect(findOrder(o.IdempotencyKey).Status).To(Equal(model.OrderStatusProcessing))
+		Expect(stock()).To(Equal(3))
+
+		expireOrder(o.ID)
+		Expect(testDB.Exec("UPDATE order_timeout_outbox SET due_at = clock_timestamp() - interval '1 second', next_attempt_at = clock_timestamp() - interval '1 second' WHERE order_id = ?", o.ID).Error).To(Succeed())
+		publisher := order.NewTimeoutPublisher(timeoutTestMQConfig(), cfg.ConsumerQueue)
+		defer publisher.Close()
+		workerCtx, stopWorker := context.WithCancel(ctx)
+		var workerDone sync.WaitGroup
+		workerDone.Add(1)
+		go func() { defer workerDone.Done(); order.NewTimeoutWorker(repo, publisher, metrics).Run(workerCtx) }()
+		defer func() { stopWorker(); workerDone.Wait() }()
+		Eventually(func() (model.OrderStatus, error) {
+			var current model.Order
+			err := testDB.First(&current, "id = ?", o.ID).Error
+			return current.Status, err
+		}, 5*time.Second, 25*time.Millisecond).Should(Equal(model.OrderStatusTimeout),
+			"提前消息应保存关单任务，由 Outbox 到期恢复，不能依赖延迟队列")
 		Expect(stock()).To(Equal(5))
 	})
 
@@ -522,7 +605,7 @@ var _ = Describe("Order invariants", func() {
 		Expect(stock()).To(Equal(4))
 	})
 
-	It("processes the real TTL dead-letter queue and releases stock", func() {
+	It("Outbox 到期直接投递并释放库存", func() {
 		conn, err := amqp.Dial(testRabbitMQURL)
 		Expect(err).NotTo(HaveOccurred())
 		ch, err := conn.Channel()
@@ -549,6 +632,12 @@ var _ = Describe("Order invariants", func() {
 		Expect(order.NewMqHandler(svc).ListenTimeout(ctx, ch, cfg.ConsumerQueue)).To(Succeed())
 		key := uuid.NewString()
 		Expect(svc.CreateOrder(ctx, buyer.ID, order.CreateOrderParam{ProductID: p.ID, Quantity: 2, IdempotencyKey: key})).To(Succeed())
+		publisher := order.NewTimeoutPublisher(timeoutTestMQConfig(), cfg.ConsumerQueue)
+		defer publisher.Close()
+		var workerDone sync.WaitGroup
+		workerDone.Add(1)
+		go func() { defer workerDone.Done(); order.NewTimeoutWorker(repo, publisher, metrics).Run(ctx) }()
+		defer func() { cancel(); workerDone.Wait() }()
 		Eventually(func() (model.OrderStatus, error) {
 			var o model.Order
 			err := testDB.First(&o, "idempotency_key = ?", key).Error
