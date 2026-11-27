@@ -1,7 +1,7 @@
 # TASK-004 Outbox 与订单超时关单
 
-- **状态：** 已完成，独立测试验收 PASS，人工最终验收通过（2026-11-27）；待归档决定
-- **来源：** [TASK-003 故障复现](TASK-003-order-timeout-publish-failure.md)
+- **状态：** 已完成，独立测试验收 PASS，人工最终验收通过（2026-11-27）；已归档（2026-11-27）
+- **来源：** [TASK-003 故障复现](../README.md)
 - **业务需求：** [订单创建与超时关单恢复](../../requirements/order-timeout.md)
 - **长期设计：** [订单超时关单与 Outbox](../../design/order-timeout-outbox.md)
 

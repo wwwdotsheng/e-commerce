@@ -17,7 +17,7 @@
 
 ## 历史任务
 
-- [TASK-004 Outbox 与订单超时关单](active/TASK-004-order-timeout-outbox.md)。已完成，独立测试及人工最终验收通过（2026-11-27），待归档决定；专项普通及 Race 各 23 项通过，相关集成 Race 回归 63 项通过，包 Race 与 go vet 通过。
+- [TASK-004 Outbox 与订单超时关单](archive/TASK-004-order-timeout-outbox.md)。已完成，独立测试及人工最终验收通过（2026-11-27）；专项普通及 Race 各 23 项通过，相关集成 Race 回归 63 项通过，包 Race 与 go vet 通过。已归档（2026-11-27）。
 - [TASK-001 站内钱包订单退款原路退回](active/TASK-001-wallet-refund.md)，已完成，待归档决定。
 
 已完成且经人工确认保留的任务归档到 `docs/tasks/archive/`。任务文件保留原有验收记录和交付结果。
