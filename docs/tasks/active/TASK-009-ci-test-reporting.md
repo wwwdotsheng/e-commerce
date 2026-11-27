@@ -1,6 +1,6 @@
 # TASK-009：GitLab CI 日志与测试报告优化
 
-- **状态：** 最小修改已实现，本地及 CI Lint 检查通过；完整修订后 CI 待验证，未提交或推送
+- **状态：** 已推送 a7175e2，GitLab CI #85 全部通过；真实失败 Job 的 Artifact 上传仍未独立验证，尚未合入 master
 - **阶段：** IMPLEMENT / Verify
 - **关联分支：** `fix/ci-test-reporting`，基线 `447f121`
 - **需求来源：** 用户本次 CI 日志与报告优化指令；不变更业务规则、CI Stage、Runner 或构建部署架构
@@ -29,7 +29,8 @@
 - [x] 最小修改 CI 参数、包范围、CLI 构建及认证日志；原业务断言保留。
 - [x] 本地 CLI 版本、输出/JUnit 成功失败夹具及 CI Lint 校验通过。
 - [x] 日志回归在原登录辅助函数上退出码 1（预期失败），恢复修复版后退出码 0；格式、编译、纯单元测试和 go vet 检查通过。
-- [ ] 完整修订后 Testcontainers/Race CI、真实失败 Job 的 Artifact 上传验收。未自动推送，不能标记 CI 通过。
+- [x] 修订后真实 Testcontainers/Race CI：用户授权推送后，流水线 #85 的 unit、integration 均通过。
+- [ ] 真实失败 Job 的 Artifact 上传验收。本次流水线无失败，不人为弱化断言或制造仓库失败；仅本地失败夹具及配置核验完成。
 
 ## 4. 验证记录
 
@@ -47,4 +48,13 @@
 - 当前请求日志只记录路径/查询等请求元数据，不打印认证 Header/Cookie/请求体；现有测试通过 Header 传 Token，未发现直接记录 DB 密码的测试辅助函数。任意新业务错误日志/SQL 未来仍需避免输出敏感数据，本次不引入全局日志重构。
 - `.gitlab-ci.yml`、tests/auth_api_test.go、tests/opaque_auth_test.go、tests/auth_logging_test.go 为实际改动；本任务文档及任务索引记录进度。
 - Go 缓存、两个独立测试 Job、Rootless BuildKit、Harbor 变量注入、master/product 构建规则及 product Kubernetes API 验收均保留，未改构建或部署脚本。
-- 未 Commit、Push、Merge，未改生产配置，原混合工作区保留。
+- 初次实施未 Commit、Push、Merge；后经用户明确要求推送，提交并推送到 fix/ci-test-reporting，未合入 master，未改生产配置，原混合工作区保留。
+
+## 6. GitLab 实际执行结果
+
+- 提交 a7175e2c394e7f768396439e7cf71e6b8a6a9294，流水线 https://gitlab.internal/root/e-commerce/-/pipelines/85 为 success。
+- unit：扩展后的 internal/pkg 全范围 Race 测试及 go vet 成功。integration：Ginkgo 2.28.1，125/125 Specs 通过，0 失败，执行约 80.509 秒。
+- 实际下载 test-results/integration.xml，127 项（含 Suite 生命周期条目）、0 failures、0 errors，路径及成功 Job 上传已验证。
+- 仅在内存中扫描实际日志和报告，unit/integration 控制台非空 access_token/refresh_token JSON 字段匹配均为 0；JUnit 解码文本匹配为 0；集成日志 BeforeEach/AfterEach 节点行匹配为 0。不输出或保存凭据值。
+- 当前为功能分支，仅触发测试，没有 build-image 或 product API 部署任务；构建发布规则未变，不用本流水线证明修改后镜像构建/部署已执行。
+- 这份执行结果和 Checklist 更新保留在本地工作区，未追加提交以免仅为记录结果再触发一轮 CI。真实失败上传及可选 verbose 变量的完整流水线执行仍未验证。

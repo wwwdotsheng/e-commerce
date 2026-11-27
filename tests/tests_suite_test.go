@@ -189,6 +189,9 @@ var _ = BeforeSuite(func() {
 		TimeZone:        config.Database.TimeZone,
 		LogLevel:        config.Database.LogLevel,
 	})
+	// Test-only SQL logger: keep real errors, suppress expected missing rows and bound values.
+	Expect(err).NotTo(HaveOccurred())
+	testDB = testDB.Session(&gorm.Session{Logger: integrationDBLogger(config.Database.LogLevel, os.Stdout)})
 	if err := applyMigrations(testDB, "../migrations"); err != nil {
 		logger.Fatal("应用数据库迁移失败", zap.Error(err))
 	}

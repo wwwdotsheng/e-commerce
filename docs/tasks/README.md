@@ -4,7 +4,9 @@
 
 ## 当前规划
 
-- [TASK-009 GitLab CI 日志与测试报告优化](active/TASK-009-ci-test-reporting.md)。最小修改已实现，本地及 CI Lint 检查通过；未提交、推送或运行修订后的完整 CI。
+- [TASK-010 预期 GORM 未找到记录日志降噪](active/TASK-010-ci-gorm-log-noise.md)。测试专用日志调整已实现，本地回归通过；完整集成/Race 待验证。
+
+- [TASK-009 GitLab CI 日志与测试报告优化](active/TASK-009-ci-test-reporting.md)。已推送 a7175e2，CI #85 的 unit/integration 全部通过，日志和 JUnit 凭据检查通过；未合入 master，真实失败 Job 上传待独立验证。
 - [TASK-007 修复发券失败后模板库存未回滚](active/TASK-007-coupon-grant-atomicity.md)。已完成，测试验收 PASS，人工最终验收通过（2026-11-27），待归档决定；旧版 1 项预期失败，修复版定向测试 2 项通过，此前普通与 Race 各 20 项通过；每人限领并发不在范围内。
 - [TASK-008 修复商品搜索回查结果缺失时切片越界](active/TASK-008-product-search-result-bounds.md)。P1，待回归测试及修复。
 - [TASK-003 复现订单提交成功但超时消息发送失败](active/TASK-003-order-timeout-publish-failure.md)。当前任务，待 Tester Agent 复现。
