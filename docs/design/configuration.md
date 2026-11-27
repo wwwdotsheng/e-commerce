@@ -38,6 +38,7 @@ AppEnv / app.env / APP_APP_ENV 已移除；旧名称出现时会明确报错，�
 
 订单 TTL 本次保持 30000 毫秒（30 秒），不是 30 分钟。
 修改 TTL 时必须迁移 RabbitMQ 已声明队列，不能直接用不同参数重声明旧队列。
+TASK-004 后新订单按该配置计算数据库支付截止时间，由 Outbox Worker 到期直接投递消费队列；新流程不向延迟队列发消息，原拓扑声明暂保留。启动前需应用 `20261121000100_order_timeout_outbox.sql` 迁移。
 database.conn_max_lifetime 保留原有整数语义，单位为分钟；此轮未改变它的运行含义。
 
 app.business_time_zone 用于解释请求里不带时区的“本地墙上时间”（默认 Asia/Shanghai），
