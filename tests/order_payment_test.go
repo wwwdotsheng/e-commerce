@@ -95,15 +95,6 @@ var _ = Describe("订单余额支付", func() {
 		buyerToken = data.AccessToken
 	})
 
-	AfterEach(func() {
-		Expect(testDB.Where("user_id IN ? OR seller_id IN ?", []uuid.UUID{buyer.ID}, []uuid.UUID{seller.ID}).Delete(&model.Order{}).Error).To(Succeed())
-		Expect(testDB.Where("product_id = ?", product.ID).Delete(&model.StockChangeLog{}).Error).To(Succeed())
-		Expect(testDB.Where("id = ?", product.ID).Delete(&model.Product{}).Error).To(Succeed())
-		Expect(testDB.Where("user_id IN ?", []uuid.UUID{buyer.ID, seller.ID}).Delete(&model.WalletLog{}).Error).To(Succeed())
-		Expect(testDB.Where("user_id IN ?", []uuid.UUID{buyer.ID, seller.ID}).Delete(&model.UserWallet{}).Error).To(Succeed())
-		Expect(testDB.Unscoped().Where("id IN ?", []uuid.UUID{buyer.ID, seller.ID}).Delete(&model.User{}).Error).To(Succeed())
-	})
-
 	It("支付成功后买家扣款、商家入账并写入支付时间", func() {
 		o := createOrder(2)
 		Expect(o.PayableAmount.InexactFloat64()).To(Equal(float64(200)))

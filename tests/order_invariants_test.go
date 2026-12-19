@@ -80,19 +80,6 @@ var _ = Describe("Order invariants", func() {
 		token, otherToken = login(buyer.Email), login(other.Email)
 	})
 
-	AfterEach(func() {
-		// Only delete IDs created by this spec, never shared fixtures.
-		Expect(testDB.Exec("DELETE FROM order_timeout_outbox WHERE order_id IN (SELECT id FROM orders WHERE user_id IN ?)", []uuid.UUID{buyer.ID, other.ID}).Error).To(Succeed())
-		Expect(testDB.Where("user_id IN ?", []uuid.UUID{buyer.ID, other.ID}).Delete(&model.Order{}).Error).To(Succeed())
-		Expect(testDB.Where("product_id = ?", p.ID).Delete(&model.StockChangeLog{}).Error).To(Succeed())
-		Expect(testDB.Where("id = ?", p.ID).Delete(&model.Product{}).Error).To(Succeed())
-		Expect(testDB.Where("id = ?", uc.ID).Delete(&model.UserCoupon{}).Error).To(Succeed())
-		Expect(testDB.Unscoped().Where("id = ?", template.ID).Delete(&model.CouponTemplate{}).Error).To(Succeed())
-		Expect(testDB.Where("user_id IN ?", []uuid.UUID{buyer.ID, other.ID}).Delete(&model.WalletLog{}).Error).To(Succeed())
-		Expect(testDB.Where("user_id IN ?", []uuid.UUID{buyer.ID, other.ID}).Delete(&model.UserWallet{}).Error).To(Succeed())
-		Expect(testDB.Unscoped().Where("id IN ?", []uuid.UUID{buyer.ID, other.ID}).Delete(&model.User{}).Error).To(Succeed())
-	})
-
 	create := func(key string, qty int, couponID string) Response {
 		return invariantRequest(http.MethodPost, "/api/v1/order/create", token, map[string]any{"product_id": p.ID.String(), "quantity": qty, "idempotency_key": key, "coupon_id": couponID})
 	}
@@ -546,11 +533,11 @@ var _ = Describe("Order invariants", func() {
 		expireOrder(o.ID)
 		name := "fail_coupon_" + uuid.NewString()[:8]
 		Expect(testDB.Exec(fmt.Sprintf("CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected coupon failure'; END $$", name)).Error).To(Succeed())
-		Expect(testDB.Exec(fmt.Sprintf("CREATE TRIGGER %s BEFORE UPDATE ON user_coupon FOR EACH ROW WHEN (OLD.id = '%s'::uuid) EXECUTE FUNCTION %s()", name, uc.ID, name)).Error).To(Succeed())
 		DeferCleanup(func() {
-			Expect(testDB.Exec("DROP TRIGGER " + name + " ON user_coupon").Error).To(Succeed())
-			Expect(testDB.Exec("DROP FUNCTION " + name + "()").Error).To(Succeed())
+			Expect(testDB.Exec("DROP TRIGGER IF EXISTS " + name + " ON user_coupon").Error).To(Succeed())
+			Expect(testDB.Exec("DROP FUNCTION IF EXISTS " + name + "()").Error).To(Succeed())
 		})
+		Expect(testDB.Exec(fmt.Sprintf("CREATE TRIGGER %s BEFORE UPDATE ON user_coupon FOR EACH ROW WHEN (OLD.id = '%s'::uuid) EXECUTE FUNCTION %s()", name, uc.ID, name)).Error).To(Succeed())
 		Expect(testOrderService.HandleOrderTimeout(context.Background(), o.ID)).NotTo(Succeed())
 		Expect(findOrder(key).Status).To(Equal(model.OrderStatusProcessing))
 		Expect(stock()).To(Equal(3))
@@ -608,22 +595,18 @@ var _ = Describe("Order invariants", func() {
 	It("Outbox 到期直接投递并释放库存", func() {
 		conn, err := amqp.Dial(testRabbitMQURL)
 		Expect(err).NotTo(HaveOccurred())
+		defer conn.Close()
 		ch, err := conn.Channel()
 		Expect(err).NotTo(HaveOccurred())
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		cfg := testOrderMQConfig
 		prefix := "inv-" + uuid.NewString()
 		cfg.Exchange = prefix + "-exchange"
 		cfg.ConsumerQueue = prefix + "-consumer"
 		cfg.DelayQueue = prefix + "-delay"
 		cfg.TTLMs = 100
-		DeferCleanup(func() {
-			cancel()
-			_, _ = ch.QueueDelete(cfg.ConsumerQueue, false, false, false)
-			_, _ = ch.QueueDelete(cfg.DelayQueue, false, false, false)
-			_ = ch.ExchangeDelete(cfg.Exchange, false, false)
-			_ = conn.Close()
-		})
+		DeferCleanup(deleteTestQueues, cfg)
 		repo := order.NewRepository(testDB, ch, &cfg)
 		Expect(repo.SetupMQ(&cfg)).To(Succeed())
 		metrics, err := order.NewMetrics(otel.Meter("mq-invariants"))

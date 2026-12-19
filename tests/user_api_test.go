@@ -14,7 +14,7 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-var _ = Describe("UserApi", Ordered, func() {
+var _ = Describe("UserApi", func() {
 	var doRegister = func(userName, email, password string) (*httptest.ResponseRecorder, Response) {
 		dto := map[string]string{
 			"user_name": userName,
@@ -33,11 +33,6 @@ var _ = Describe("UserApi", Ordered, func() {
 		return w, resp
 	}
 
-	BeforeAll(func() {
-		testDB.Exec("delete from users where email = ?", "test@example.com")
-		testDB.Exec("delete from users where email = ?", "new@example.com")
-	})
-
 	Describe("Post /api/v1/user/register", func() {
 		Context("业务规则验证", func() {
 			It("创建用户", func() {
@@ -54,6 +49,8 @@ var _ = Describe("UserApi", Ordered, func() {
 
 			DescribeTable("冲突路径: 验证注册限制",
 				func(u, e, p string, expectedErr *errno.Errno) {
+					_, existing := doRegister("test-user", "test@example.com", "123456789")
+					Expect(existing.Code).To(Equal(errno.OK.FullCode()))
 					w, resp := doRegister(u, e, p)
 					Expect(w.Code).To(Equal(http.StatusOK))
 					Expect(resp.Code).To(Equal(expectedErr.FullCode()))

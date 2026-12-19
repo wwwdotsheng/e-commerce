@@ -31,10 +31,18 @@ func TestTimeoutPublisherBoundsStalledHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
-	sockets := make(chan net.Conn, 2)
+	const attempts = 2
+	sockets := make(chan net.Conn, attempts)
+	defer func() {
+		// 先解除 Accept 的阻塞，再回收测试提前退出时尚未取走的连接。
+		_ = listener.Close()
+		for socket := range sockets {
+			_ = socket.Close()
+		}
+	}()
 	go func() {
-		for range 2 {
+		defer close(sockets)
+		for range attempts {
 			socket, err := listener.Accept()
 			if err != nil {
 				return
@@ -48,7 +56,7 @@ func TestTimeoutPublisherBoundsStalledHandshake(t *testing.T) {
 	}, "timeout-test")
 	defer publisher.Close()
 	event := &model.OrderTimeoutOutbox{ID: uuid.New(), OrderID: uuid.New()}
-	for range 2 {
+	for range attempts {
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		start := time.Now()
 		err := publisher.PublishTimeout(ctx, event)
@@ -60,7 +68,10 @@ func TestTimeoutPublisherBoundsStalledHandshake(t *testing.T) {
 			t.Fatal("cancellation did not interrupt handshake")
 		}
 		select {
-		case socket := <-sockets:
+		case socket, ok := <-sockets:
+			if !ok {
+				t.Fatal("listener stopped before accepting the expected connection")
+			}
 			_ = socket.Close()
 		case <-time.After(time.Second):
 			t.Fatal("publisher did not open a new connection")

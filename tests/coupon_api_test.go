@@ -19,7 +19,7 @@ import (
 // 这个模块之前没有测试。它的 CreateTemplate 有一个容易踩的坑：
 // start_time / end_time 用的是 "2006-01-02 15:04:05" 格式，不是 RFC3339。
 // 传 RFC3339 会在 service 里 time.Parse 失败，被 response.Write 包成 B01001。
-var _ = Describe("CouponApi", Ordered, func() {
+var _ = Describe("CouponApi", func() {
 	var (
 		couponToken  string
 		couponEmail  string
@@ -69,7 +69,7 @@ var _ = Describe("CouponApi", Ordered, func() {
 		return base
 	}
 
-	BeforeAll(func() {
+	BeforeEach(func() {
 		userName := "cpn_" + uuid.New().String()[:8]
 		couponEmail = userName + "@test.com"
 
@@ -107,7 +107,6 @@ var _ = Describe("CouponApi", Ordered, func() {
 			}
 			_ = json.Unmarshal(resp.Data, &data)
 			Expect(data.ID).NotTo(BeEmpty())
-			templateID = data.ID
 
 			// 落库验证
 			var cnt int64
@@ -165,8 +164,17 @@ var _ = Describe("CouponApi", Ordered, func() {
 	})
 
 	Describe("POST /api/v1/coupon/grant", func() {
+		BeforeEach(func() {
+			_, resp := doCoupon(http.MethodPost, "/api/v1/coupon/template", validTemplate(nil), true)
+			Expect(resp.Code).To(Equal(errno.OK.FullCode()))
+			var data struct{ ID string }
+			Expect(json.Unmarshal(resp.Data, &data)).To(Succeed())
+			Expect(data.ID).NotTo(BeEmpty())
+			templateID = data.ID
+		})
+
 		It("给指定用户发券成功", func() {
-			Expect(templateID).NotTo(BeEmpty(), "依赖前面创建模板的用例")
+
 			_, resp := doCoupon(http.MethodPost, "/api/v1/coupon/grant", map[string]interface{}{
 				"template_id": templateID,
 				"user_id":     couponUserID,

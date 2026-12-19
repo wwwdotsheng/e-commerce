@@ -1,7 +1,6 @@
 package tests
 
 import (
-	"context"
 	"e-commerce/internal/app"
 	"e-commerce/internal/auth"
 	"e-commerce/internal/config"
@@ -16,7 +15,6 @@ import (
 	"e-commerce/pkg/redis"
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 	"testing"
 	"time"
@@ -37,6 +35,24 @@ import (
 )
 
 func TestTests(t *testing.T) {
+	if os.Getenv("CONFIG_PATH") == "" {
+		t.Setenv("CONFIG_PATH", "../configs/config.yaml")
+	}
+
+	// The integration suite applies the same checked-in SQL migrations used by deployments.
+	// Legacy token_secret remains accepted for configuration compatibility.
+	if os.Getenv("APP_AUTH_TOKEN_SECRET") == "" {
+		t.Setenv("APP_AUTH_TOKEN_SECRET", "test-only-token-secret")
+	}
+
+	// These are credentials for disposable containers, never deployment secrets.
+	if os.Getenv("APP_DATABASE_PASSWORD") == "" {
+		t.Setenv("APP_DATABASE_PASSWORD", "test-postgres-password")
+	}
+	if os.Getenv("APP_RABBITMQ_PASSWORD") == "" {
+		t.Setenv("APP_RABBITMQ_PASSWORD", "test-rabbit-password")
+	}
+
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "Tests Suite")
 }
@@ -58,7 +74,6 @@ var (
 	rmqContainer   testcontainers.Container
 	mqCh           *amqp.Channel
 	mqCleanup      func()
-	appStopFunc    func()
 )
 
 var logger *zap.Logger
@@ -66,32 +81,13 @@ var testOrderService *order.Service
 var testRefundWorker *order.RefundWorker
 var testOrderMQConfig config.OrderMQConfig
 var testRabbitMQURL string
+var newTestRouter func() *gin.Engine
 
 var _ = BeforeSuite(func() {
-	if os.Getenv("CONFIG_PATH") == "" {
-		os.Setenv("CONFIG_PATH", "../configs/config.yaml")
-	}
-
-	// The integration suite applies the same checked-in SQL migrations used by deployments.
-	// Legacy token_secret remains accepted for configuration compatibility.
-	if os.Getenv("APP_AUTH_TOKEN_SECRET") == "" {
-		os.Setenv("APP_AUTH_TOKEN_SECRET", "test-only-token-secret")
-	}
-
-	// These are credentials for disposable containers, never deployment secrets.
-	if os.Getenv("APP_DATABASE_PASSWORD") == "" {
-		os.Setenv("APP_DATABASE_PASSWORD", "test-postgres-password")
-	}
-	if os.Getenv("APP_RABBITMQ_PASSWORD") == "" {
-		os.Setenv("APP_RABBITMQ_PASSWORD", "test-rabbit-password")
-	}
-
 	ctx, stop, config, err := app.Bootstrap()
-	if err != nil {
-		log.Fatalf("应用启动失败：%v", err)
-	}
+	Expect(err).NotTo(HaveOccurred())
 
-	appStopFunc = stop
+	DeferCleanup(stop)
 
 	// --- PostgreSQL ---
 	pgContainer, err = postgres.Run(
@@ -106,19 +102,13 @@ var _ = BeforeSuite(func() {
 				WithStartupTimeout(15*time.Second),
 		),
 	)
-	if err != nil {
-		log.Fatalf("failed to start postgres container: %v", err)
-	}
-
+	DeferCleanup(func() error { return testcontainers.TerminateContainer(pgContainer) })
+	Expect(err).NotTo(HaveOccurred())
 	pgPort, err := pgContainer.MappedPort(ctx, "5432")
-	if err != nil {
-		log.Fatalf("failed to get mapped port: %v", err)
-	}
+	Expect(err).NotTo(HaveOccurred())
 
 	pgHost, err := pgContainer.Host(ctx)
-	if err != nil {
-		log.Fatalf("failed to get host: %v", err)
-	}
+	Expect(err).NotTo(HaveOccurred())
 
 	config.Database.Port = pgPort.Int()
 	config.Database.Host = pgHost
@@ -128,18 +118,12 @@ var _ = BeforeSuite(func() {
 		ctx,
 		config.ImageRef(config.TestImages.Redis),
 	)
-	if err != nil {
-		log.Fatalf("failed to start redis container: %v", err)
-	}
-
+	DeferCleanup(func() error { return testcontainers.TerminateContainer(redisContainer) })
+	Expect(err).NotTo(HaveOccurred())
 	redisHost, err := redisContainer.Host(ctx)
-	if err != nil {
-		log.Fatalf("failed to get redis host: %v", err)
-	}
+	Expect(err).NotTo(HaveOccurred())
 	redisPort, err := redisContainer.MappedPort(ctx, "6379")
-	if err != nil {
-		log.Fatalf("failed to get redis mapped port: %v", err)
-	}
+	Expect(err).NotTo(HaveOccurred())
 
 	config.Redis.Host = redisHost
 	config.Redis.Port = redisPort.Int()
@@ -155,18 +139,12 @@ var _ = BeforeSuite(func() {
 		},
 		Started: true,
 	})
-	if err != nil {
-		log.Fatalf("failed to start rabbitmq container: %v", err)
-	}
-
+	DeferCleanup(func() error { return testcontainers.TerminateContainer(rmqContainer) })
+	Expect(err).NotTo(HaveOccurred())
 	rmqHost, err := rmqContainer.Host(ctx)
-	if err != nil {
-		log.Fatalf("failed to get rmq host: %v", err)
-	}
+	Expect(err).NotTo(HaveOccurred())
 	rmqPort, err := rmqContainer.MappedPort(ctx, "5672/tcp")
-	if err != nil {
-		log.Fatalf("failed to get rmq mapped port: %v", err)
-	}
+	Expect(err).NotTo(HaveOccurred())
 
 	config.RabbitMQ.Host = rmqHost
 	config.RabbitMQ.Port = rmqPort.Int()
@@ -191,10 +169,11 @@ var _ = BeforeSuite(func() {
 	})
 	// Test-only SQL logger: keep real errors, suppress expected missing rows and bound values.
 	Expect(err).NotTo(HaveOccurred())
+	sqlDB, err := testDB.DB()
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(sqlDB.Close)
 	testDB = testDB.Session(&gorm.Session{Logger: integrationDBLogger(config.Database.LogLevel, os.Stdout)})
-	if err := applyMigrations(testDB, "../migrations"); err != nil {
-		logger.Fatal("应用数据库迁移失败", zap.Error(err))
-	}
+	Expect(applyMigrations(testDB, "../migrations")).To(Succeed())
 	testRedis, err = redis.Init(ctx, redis.Config{
 		Host:     config.Redis.Host,
 		Port:     config.Redis.Port,
@@ -203,6 +182,8 @@ var _ = BeforeSuite(func() {
 		PoolSize: config.Redis.PoolSize,
 	})
 
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(testRedis.Close)
 	mqCh, mqCleanup, err = mq.InitMq(ctx, logger, mq.Config{
 		User:     config.RabbitMQ.User,
 		Password: config.RabbitMQ.Password,
@@ -210,6 +191,8 @@ var _ = BeforeSuite(func() {
 		Port:     config.RabbitMQ.Port,
 	})
 
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(mqCleanup)
 	// --- Service 初始化 ---
 	authRepo := auth.NewRepository(testDB, testRedis, &config.Auth)
 	authSvc := auth.NewService(authRepo, &config.Auth)
@@ -218,25 +201,17 @@ var _ = BeforeSuite(func() {
 
 	userMeter := mp.Meter("user_api")
 	userMetrics, err := user.NewMetrics(userMeter)
-	if err != nil {
-		logger.Fatal("metrics初始化失败", zap.Error(err))
-	}
+	Expect(err).NotTo(HaveOccurred())
 	userRepo := user.NewRepository(testDB)
 	userSvc := user.NewService(userRepo, walletRepo, userMetrics)
 
 	bizMeter := mp.Meter("business_api")
 	walletMetrics, err := wallet.NewMetrics(bizMeter)
-	if err != nil {
-		logger.Fatal("wallet metrics初始化失败", zap.Error(err))
-	}
+	Expect(err).NotTo(HaveOccurred())
 	orderMetrics, err := order.NewMetrics(bizMeter)
-	if err != nil {
-		logger.Fatal("order metrics初始化失败", zap.Error(err))
-	}
+	Expect(err).NotTo(HaveOccurred())
 	couponMetrics, err := coupon.NewMetrics(bizMeter)
-	if err != nil {
-		logger.Fatal("coupon metrics初始化失败", zap.Error(err))
-	}
+	Expect(err).NotTo(HaveOccurred())
 
 	walletSvc := wallet.NewService(walletRepo, walletMetrics)
 
@@ -244,52 +219,19 @@ var _ = BeforeSuite(func() {
 	productSvc := product.NewService(testDB, productRepo, nil, logger)
 
 	orderRepo := order.NewRepository(testDB, mqCh, &config.OrderMQ)
-	if err := orderRepo.SetupMQ(&config.OrderMQ); err != nil {
-		logger.Fatal("初始化order mq失败", zap.Error(err))
-	}
+	Expect(orderRepo.SetupMQ(&config.OrderMQ)).To(Succeed())
 	couponRepo := coupon.NewRepository(testDB)
 	businessLocation, err := config.BusinessLocation()
-	if err != nil {
-		logger.Fatal("业务时区无效", zap.Error(err))
-	}
+	Expect(err).NotTo(HaveOccurred())
 	couponH := coupon.NewHandler(coupon.NewService(testDB, couponRepo, couponMetrics, businessLocation))
 	orderSvc := order.NewService(testDB, orderRepo, productRepo, couponRepo, walletRepo, orderMetrics)
 	testOrderService = orderSvc
 	testRefundWorker = order.NewRefundWorker(orderRepo, couponRepo)
 	testOrderMQConfig = config.OrderMQ
 
-	testRouter, err = app.SetupRouter(config, authSvc, userSvc, walletSvc, productSvc, orderSvc, couponH, logger, &mp)
-	if err != nil {
-		logger.Fatal("初始化路由失败", zap.Error(err))
+	newTestRouter = func() *gin.Engine {
+		router, err := app.SetupRouter(config, authSvc, userSvc, walletSvc, productSvc, orderSvc, couponH, logger, &mp)
+		Expect(err).NotTo(HaveOccurred())
+		return router
 	}
-})
-
-var _ = AfterSuite(func() {
-	logger.Info("正在清理测试资源...")
-	if appStopFunc != nil {
-		appStopFunc()
-	}
-	ctx := context.Background()
-
-	if mqCleanup != nil {
-		mqCleanup()
-	}
-
-	defer func() {
-		if err := pgContainer.Terminate(ctx); err != nil {
-			log.Fatalf("failed to terminate postgres container: %v", err)
-		}
-	}()
-	defer func() {
-		if err := redisContainer.Terminate(ctx); err != nil {
-			log.Fatalf("failed to terminate redis container: %v", err)
-		}
-	}()
-	defer func() {
-		if rmqContainer != nil {
-			if err := rmqContainer.Terminate(ctx); err != nil {
-				log.Fatalf("failed to terminate rabbitmq container: %v", err)
-			}
-		}
-	}()
 })

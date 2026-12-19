@@ -36,7 +36,7 @@ type listOrdersResponse struct {
 	Total  int64       `json:"total"`
 }
 
-var _ = Describe("OrderApi", Ordered, func() {
+var _ = Describe("OrderApi", func() {
 	var (
 		publisherID     uuid.UUID
 		buyerID         uuid.UUID
@@ -92,32 +92,26 @@ var _ = Describe("OrderApi", Ordered, func() {
 		return w, resp
 	}
 
-	BeforeAll(func() {
-		pwHash, _ := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.DefaultCost)
+	BeforeEach(func() {
+		pwHash, _ := bcrypt.GenerateFromPassword([]byte("password123"), bcrypt.MinCost)
 
 		publisherID = uuid.New()
-		testDB.Exec(`INSERT INTO users (id, user_name, email, password, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())`,
-			publisherID, "order-publisher", "order-pub@test.com", string(pwHash))
+		Expect(testDB.Exec(`INSERT INTO users (id, user_name, email, password, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())`,
+			publisherID, "order-publisher", "order-pub@test.com", string(pwHash)).Error).To(Succeed())
 
 		buyerID = uuid.New()
-		testDB.Exec(`INSERT INTO users (id, user_name, email, password, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())`,
-			buyerID, "order-buyer", "order-buyer@test.com", string(pwHash))
+		Expect(testDB.Exec(`INSERT INTO users (id, user_name, email, password, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())`,
+			buyerID, "order-buyer", "order-buyer@test.com", string(pwHash)).Error).To(Succeed())
 
 		productID = uuid.New()
-		testDB.Exec(`INSERT INTO products (id, seller_id, name, description, price, stock, frozen_stock, status, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
-			productID, publisherID, "Test Item", "desc", 99.99, 10, 0, "active", 1)
+		Expect(testDB.Exec(`INSERT INTO products (id, seller_id, name, description, price, stock, frozen_stock, status, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+			productID, publisherID, "Test Item", "desc", 99.99, 10, 0, "active", 1).Error).To(Succeed())
 
-		testDB.Exec(`INSERT INTO products (id, seller_id, name, description, price, stock, frozen_stock, status, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
-			lowStockProduct, publisherID, "Low Stock", "desc", 9.99, 0, 0, "active", 1)
+		Expect(testDB.Exec(`INSERT INTO products (id, seller_id, name, description, price, stock, frozen_stock, status, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+			lowStockProduct, publisherID, "Low Stock", "desc", 9.99, 0, 0, "active", 1).Error).To(Succeed())
 
 		accessToken = doLogin("order-buyer@test.com", "password123")
 		Expect(accessToken).NotTo(BeEmpty())
-	})
-
-	AfterAll(func() {
-		testDB.Exec("DELETE FROM orders WHERE user_id = ?", buyerID)
-		testDB.Exec("DELETE FROM products WHERE id IN (?, ?)", productID, lowStockProduct)
-		testDB.Exec("DELETE FROM users WHERE id IN (?, ?)", publisherID, buyerID)
 	})
 
 	Describe("POST /api/v1/order/create", func() {
@@ -183,7 +177,6 @@ var _ = Describe("OrderApi", Ordered, func() {
 
 	Describe("GET /api/v1/order/list", func() {
 		It("返回用户订单列表", func() {
-			testDB.Exec("DELETE FROM orders WHERE user_id = ?", buyerID)
 			for i := 0; i < 3; i++ {
 				key := fmt.Sprintf("list-data-%d-%d", i, time.Now().UnixNano())
 				doCreateOrder(accessToken, map[string]interface{}{

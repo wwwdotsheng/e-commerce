@@ -14,11 +14,11 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-var _ = Describe("WalletApi", Ordered, func() {
+var _ = Describe("WalletApi", func() {
 	var walletToken string
 	var walletUserID uuid.UUID
 
-	BeforeAll(func() {
+	BeforeEach(func() {
 		walletUser := "wallet_" + uuid.New().String()[:8]
 		regBody, _ := json.Marshal(map[string]string{
 			"user_name": walletUser,

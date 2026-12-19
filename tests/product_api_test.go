@@ -12,11 +12,10 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-var _ = Describe("ProductApi", Ordered, func() {
-	var productID string
+var _ = Describe("ProductApi", func() {
 	var prodToken string
 
-	BeforeAll(func() {
+	BeforeEach(func() {
 		prodUser := "prod_" + uuid.New().String()[:8]
 		regBody, _ := json.Marshal(map[string]string{
 			"user_name": prodUser,
@@ -81,7 +80,8 @@ var _ = Describe("ProductApi", Ordered, func() {
 		Expect(resp.Data).NotTo(BeNil())
 	})
 
-	It("创建商品并获取详情", func() {
+	createProduct := func() string {
+		GinkgoHelper()
 		body, _ := json.Marshal(map[string]interface{}{
 			"name":        "详情测试商品",
 			"description": "详情测试描述",
@@ -118,7 +118,11 @@ var _ = Describe("ProductApi", Ordered, func() {
 		Expect(listResp.Code).To(Equal(errno.OK.FullCode()))
 		Expect(listResp.Data.Products).NotTo(BeEmpty())
 
-		productID = listResp.Data.Products[0].ID
+		return listResp.Data.Products[0].ID
+	}
+
+	It("创建商品并获取详情", func() {
+		productID := createProduct()
 
 		detailReq, _ := http.NewRequest(http.MethodGet, "/api/v1/product/"+productID, nil)
 		detailReq.Header.Set("Authorization", prodToken)
@@ -137,6 +141,7 @@ var _ = Describe("ProductApi", Ordered, func() {
 	})
 
 	It("更新商品属性成功", func() {
+		productID := createProduct()
 		body, _ := json.Marshal(map[string]interface{}{
 			"name":  "更新后的商品名",
 			"price": 299.0,
@@ -153,6 +158,7 @@ var _ = Describe("ProductApi", Ordered, func() {
 	})
 
 	It("更新商品状态成功", func() {
+		productID := createProduct()
 		body, _ := json.Marshal(map[string]string{
 			"status": "inactive",
 		})
@@ -168,6 +174,7 @@ var _ = Describe("ProductApi", Ordered, func() {
 	})
 
 	It("删除商品成功", func() {
+		productID := createProduct()
 		req, _ := http.NewRequest(http.MethodDelete, "/api/v1/product/"+productID, nil)
 		req.Header.Set("Authorization", prodToken)
 		w := httptest.NewRecorder()

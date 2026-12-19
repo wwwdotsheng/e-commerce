@@ -15,9 +15,6 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-var accessToken string
-var refreshToken string
-
 type LoginData struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
@@ -41,48 +38,36 @@ func doLogin(email, password string) (*httptest.ResponseRecorder, Response) {
 	return w, resp
 }
 
-var _ = Describe("AuthApi", Ordered, func() {
+var _ = Describe("AuthApi", func() {
 	insertUserId, err := uuid.NewV7()
 	if err != nil {
 		panic(err)
 	}
 
-	var cleanup = func() {
-		ctx := context.Background()
-		testDB.Exec("delete from users where email = ? or user_name = ?", "test@example.com", "test")
-		sessions := testRedis.SMembers(ctx, fmt.Sprintf("ident:u_sess:%d", insertUserId))
-		for _, session := range sessions.Val() {
-			testRedis.Del(ctx, fmt.Sprintf("ident:sess:%s", session))
-		}
-		testRedis.Del(ctx, fmt.Sprintf("ident:u_sess:%s", insertUserId))
+	var accessToken, refreshToken string
+	BeforeEach(func() {
+		hash, err := bcrypt.GenerateFromPassword([]byte("123456789"), bcrypt.MinCost)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(testDB.Exec("insert into users (id, user_name, email, password) values (?, ?,?,?)", insertUserId, "test", "test@example.com", string(hash)).Error).To(Succeed())
+	})
+	login := func() {
+		GinkgoHelper()
+		_, resp := doLogin("test@example.com", "123456789")
+		Expect(resp.Code).To(Equal(errno.OK.FullCode()))
+		var loginData LoginData
+		Expect(json.Unmarshal(resp.Data, &loginData)).To(Succeed())
+		accessToken, refreshToken = loginData.AccessToken, loginData.RefreshToken
 	}
 
-	BeforeAll(func() {
-		cleanup()
-		bytes, _ := bcrypt.GenerateFromPassword([]byte("123456789"), bcrypt.DefaultCost)
-		testDB.Exec("insert into users (id, user_name, email, password) values (?, ?,?,?)", insertUserId, "test", "test@example.com", string(bytes))
-		_, resp := doLogin("test@example.com", "123456789")
-
-		var loginData LoginData
-		_ = json.Unmarshal(resp.Data, &loginData)
-		accessToken, refreshToken = loginData.AccessToken, loginData.RefreshToken
-	})
-
-	AfterAll(func() {
-		cleanup()
-	})
-
 	It("登陆成功", func() {
-		testRedis.Del(context.Background(), fmt.Sprintf("ident:u_sess:%s", insertUserId))
-
 		w, resp := doLogin("test@example.com", "123456789")
 		var loginData LoginData
 		_ = json.Unmarshal(resp.Data, &loginData)
 		Expect(resp.Code).To(Equal(errno.OK.FullCode()))
 		Expect(resp.UserMsg).To(Equal(errno.OK.Message))
 		Expect(w.Code).To(Equal(http.StatusOK))
-		Expect(accessToken).NotTo(BeEmpty())
-		Expect(refreshToken).NotTo(BeEmpty())
+		Expect(loginData.AccessToken).NotTo(BeEmpty())
+		Expect(loginData.RefreshToken).NotTo(BeEmpty())
 
 		ctx := context.Background()
 		result, err := testRedis.SMembers(ctx, fmt.Sprintf("ident:u_sess:%s", insertUserId)).Result()
@@ -93,8 +78,6 @@ var _ = Describe("AuthApi", Ordered, func() {
 		}
 		Expect(loginData.AccessToken == getRedisField("at")).To(BeTrue(), "access token must match Redis session")
 		Expect(loginData.RefreshToken == getRedisField("rt")).To(BeTrue(), "refresh token must match Redis session")
-		accessToken = loginData.AccessToken
-		refreshToken = loginData.RefreshToken
 	})
 	DescribeTable("冲突路径: 验证登陆限制",
 		func(e, p string, expectedErr *errno.Errno) {
@@ -108,6 +91,7 @@ var _ = Describe("AuthApi", Ordered, func() {
 	)
 
 	It("POST /api/v1/auth/fetch-access-token - 刷新 AccessToken 成功", func() {
+		login()
 		req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/fetch-access-token", nil)
 		req.Header.Set("Authorization", refreshToken)
 		req.Header.Set("Content-Type", "application/json")
@@ -133,11 +117,10 @@ var _ = Describe("AuthApi", Ordered, func() {
 
 		currentAt := testRedis.HGet(ctx, fmt.Sprintf("ident:sess:%s", sessions[0]), "at").Val()
 		Expect(currentAt == data["access_token"]).To(BeTrue(), "rotated access token must match Redis session")
-
-		accessToken = data["access_token"]
 	})
 
 	It("POST /api/v1/auth/fetch-refresh-token - 刷新 RefreshToken 成功", func() {
+		login()
 		req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/fetch-refresh-token", nil)
 		req.Header.Set("Authorization", accessToken)
 		req.Header.Set("Content-Type", "application/json")
@@ -163,11 +146,16 @@ var _ = Describe("AuthApi", Ordered, func() {
 
 		currentAt := testRedis.HGet(ctx, fmt.Sprintf("ident:sess:%s", sessions[0]), "rt").Val()
 		Expect(currentAt == data["refresh_token"]).To(BeTrue(), "rotated refresh token must match Redis session")
-
-		refreshToken = data["refresh_token"]
 	})
 
-	It("POST /api/v1/auth/logout - 登出并清理 Redis 会话", func() {
+	logout := func() {
+		GinkgoHelper()
+		login()
+		ctx := context.Background()
+		userSessKey := fmt.Sprintf("ident:u_sess:%s", insertUserId)
+		before, err := testRedis.SMembers(ctx, userSessKey).Result()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(before).To(HaveLen(1))
 		req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
 		req.Header.Set("Authorization", accessToken)
 
@@ -179,17 +167,18 @@ var _ = Describe("AuthApi", Ordered, func() {
 		_ = json.Unmarshal(w.Body.Bytes(), &resp)
 		Expect(resp.Code).To(Equal(errno.OK.FullCode()))
 
-		ctx := context.Background()
-		userSessKey := fmt.Sprintf("ident:u_sess:%s", insertUserId)
-
-		sessions := testRedis.SMembers(ctx, userSessKey).Val()
+		sessions, err := testRedis.SMembers(ctx, userSessKey).Result()
+		Expect(err).NotTo(HaveOccurred())
 		Expect(len(sessions)).To(Equal(0), "登出后 Redis 集合应为空")
 
-		exists := testRedis.Exists(ctx, fmt.Sprintf("ident:sess:%s", accessToken)).Val()
+		exists, err := testRedis.Exists(ctx, fmt.Sprintf("ident:sess:%s", before[0])).Result()
+		Expect(err).NotTo(HaveOccurred())
 		Expect(exists).To(Equal(int64(0)))
-	})
+	}
+	It("POST /api/v1/auth/logout - 登出并清理 Redis 会话", logout)
 
 	It("验证登出后的失效性 - 使用旧的 RefreshToken 尝试刷新", func() {
+		logout()
 		req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/fetch-access-token", nil)
 		req.Header.Set("Authorization", refreshToken)
 
@@ -216,6 +205,7 @@ var _ = Describe("AuthApi", Ordered, func() {
 	})
 
 	It("冲突路径: 恶意刷新 - 使用 AccessToken 去刷新 AccessToken", func() {
+		login()
 		req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/fetch-access-token", nil)
 		// 刷新接口应严格检查 Token 类型，不能用 AT 充当 RT
 		req.Header.Set("Authorization", accessToken)
@@ -229,15 +219,16 @@ var _ = Describe("AuthApi", Ordered, func() {
 	})
 
 	It("并发安全性: 快速双击刷新（模拟网络重试）", func() {
+		login()
 		// 这里测试 Redis 的原子性或你的业务锁
 		// 连续发送两次刷新请求，验证系统是否能优雅处理或只允许一次生效
-		done := make(chan bool)
+		done := make(chan struct{})
 		go func() {
+			defer close(done)
 			w := httptest.NewRecorder()
 			req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/fetch-access-token", nil)
 			req.Header.Set("Authorization", refreshToken)
 			testRouter.ServeHTTP(w, req)
-			done <- true
 		}()
 
 		// 同步执行第二次

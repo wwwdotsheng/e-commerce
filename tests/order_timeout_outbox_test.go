@@ -225,18 +225,19 @@ var _ = Describe("TASK-004 Outbox", func() {
 		GinkgoHelper()
 		name := "task004_fault_" + uuid.NewString()[:8]
 		Expect(testDB.Exec(fmt.Sprintf("CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'task004 injected failure'; END $$", name)).Error).To(Succeed())
-		Expect(testDB.Exec(fmt.Sprintf("CREATE TRIGGER %s BEFORE UPDATE ON %s FOR EACH ROW WHEN (%s) EXECUTE FUNCTION %s()", name, table, predicate, name)).Error).To(Succeed())
 		cleanup := func() {
 			Expect(testDB.Exec(fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON %s", name, table)).Error).To(Succeed())
 			Expect(testDB.Exec("DROP FUNCTION IF EXISTS " + name + "()").Error).To(Succeed())
 		}
 		DeferCleanup(cleanup)
+		Expect(testDB.Exec(fmt.Sprintf("CREATE TRIGGER %s BEFORE UPDATE ON %s FOR EACH ROW WHEN (%s) EXECUTE FUNCTION %s()", name, table, predicate, name)).Error).To(Succeed())
 		return cleanup
 	}
 
 	BeforeEach(func() {
 		consumers = nil
 		ctx, cancel = context.WithCancel(clog.WithLogger(context.Background(), logger))
+		DeferCleanup(cancel)
 		buyer = model.User{ID: uuid.New(), UserName: "outbox-" + uuid.NewString()[:8], Email: uuid.NewString() + "@example.test", UserType: model.UserTypeBuyer, Status: model.UserStatusActive}
 		seller = model.User{ID: uuid.New(), UserName: "seller-" + uuid.NewString()[:8], Email: uuid.NewString() + "@example.test", UserType: model.UserTypeSeller, Status: model.UserStatusActive}
 		Expect(testDB.Create(&buyer).Error).To(Succeed())
@@ -252,18 +253,28 @@ var _ = Describe("TASK-004 Outbox", func() {
 		var err error
 		connection, err = amqp.Dial(testRabbitMQURL)
 		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = connection.Close() })
 		channel, err = connection.Channel()
 		Expect(err).NotTo(HaveOccurred())
 		cfg = testOrderMQConfig
 		prefix := "task004-" + uuid.NewString()
 		cfg.Exchange, cfg.ConsumerQueue, cfg.DelayQueue = prefix+"-exchange", prefix+"-consumer", prefix+"-delay"
 		cfg.TTLMs = 60000
+		DeferCleanup(deleteTestQueues, cfg)
 		repo = order.NewRepository(testDB, channel, &cfg)
 		Expect(repo.SetupMQ(&cfg)).To(Succeed())
 		metrics, err := order.NewMetrics(otel.Meter("task004"))
 		Expect(err).NotTo(HaveOccurred())
 		svc = order.NewService(testDB, repo, product.NewRepository(testDB), coupon.NewRepository(testDB), wallet.NewRepository(testDB, testRedis), metrics)
 		publisher = order.NewTimeoutPublisher(timeoutTestMQConfig(), cfg.ConsumerQueue)
+		DeferCleanup(func() { publisher.Close() })
+		DeferCleanup(func() {
+			cancel()
+			background.Wait()
+			for _, consumer := range consumers {
+				Eventually(consumer.Ready, 6*time.Second).Should(BeFalse())
+			}
+		})
 		worker = order.NewTimeoutWorker(repo, publisher, metrics)
 		router = gin.New()
 		router.Use(contextx.SetConfig(&config.AppConfig{}))
@@ -271,34 +282,6 @@ var _ = Describe("TASK-004 Outbox", func() {
 			c.Request = c.Request.WithContext(identity.SetAccountInfo(ctx, &identity.AccountInfo{AccountId: buyer.ID, SessionID: "task004"}))
 		})
 		router.POST("/orders", order.NewHandler(svc).CreateOrder)
-	})
-
-	AfterEach(func() {
-		cancel()
-		background.Wait()
-		for _, consumer := range consumers {
-			Eventually(consumer.Ready, 6*time.Second).Should(BeFalse())
-		}
-		publisher.Close()
-		// Separate admin connection remains usable even if the test closed its channel.
-		admin, err := amqp.Dial(testRabbitMQURL)
-		Expect(err).NotTo(HaveOccurred())
-		adminCh, err := admin.Channel()
-		Expect(err).NotTo(HaveOccurred())
-		_, _ = adminCh.QueueDelete(cfg.ConsumerQueue, false, false, false)
-		_, _ = adminCh.QueueDelete(cfg.DelayQueue, false, false, false)
-		_ = adminCh.ExchangeDelete(cfg.Exchange, false, false)
-		_ = admin.Close()
-		_ = connection.Close()
-		Expect(testDB.Exec("DELETE FROM order_timeout_outbox WHERE order_id IN (SELECT id FROM orders WHERE user_id = ?)", buyer.ID).Error).To(Succeed())
-		Expect(testDB.Where("user_id = ?", buyer.ID).Delete(&model.Order{}).Error).To(Succeed())
-		Expect(testDB.Where("product_id = ?", p.ID).Delete(&model.StockChangeLog{}).Error).To(Succeed())
-		Expect(testDB.Delete(&p).Error).To(Succeed())
-		Expect(testDB.Delete(&couponRecord).Error).To(Succeed())
-		Expect(testDB.Delete(&template).Error).To(Succeed())
-		Expect(testDB.Where("user_id IN ?", []uuid.UUID{buyer.ID, seller.ID}).Delete(&model.WalletLog{}).Error).To(Succeed())
-		Expect(testDB.Where("user_id IN ?", []uuid.UUID{buyer.ID, seller.ID}).Delete(&model.UserWallet{}).Error).To(Succeed())
-		Expect(testDB.Unscoped().Where("id IN ?", []uuid.UUID{buyer.ID, seller.ID}).Delete(&model.User{}).Error).To(Succeed())
 	})
 
 	It("TASK003Legacy 发布失败后订单已提交，同键重试不补发且到期仍占资源", func() {
@@ -496,7 +479,10 @@ var _ = Describe("TASK-004 Outbox", func() {
 		processor := observedTimeoutProcessor(func(opCtx context.Context, id uuid.UUID) error {
 			err := svc.HandleOrderTimeout(opCtx, id)
 			if err != nil {
-				failures <- err
+				select {
+				case failures <- err:
+				case <-opCtx.Done():
+				}
 			}
 			return err
 		})
@@ -755,7 +741,8 @@ var _ = Describe("TASK-004 Outbox", func() {
 		defer tx.Rollback()
 		Expect(tx.Exec("UPDATE orders SET payment_deadline = clock_timestamp() + interval '300 milliseconds' WHERE id = ?", o.ID).Error).To(Succeed())
 		done := make(chan error, 1)
-		go func() { _, err := svc.PayOrder(ctx, buyer.ID, "task004", o.ID); done <- err }()
+		background.Add(1)
+		go func() { defer background.Done(); _, err := svc.PayOrder(ctx, buyer.ID, "task004", o.ID); done <- err }()
 		// PostgreSQL reports lock waiting, so the payment transaction has started.
 		var pid int
 		Expect(tx.Raw("SELECT pg_backend_pid()").Scan(&pid).Error).To(Succeed())
@@ -779,8 +766,14 @@ var _ = Describe("TASK-004 Outbox", func() {
 			start := make(chan struct{})
 			payment := make(chan error, 1)
 			timeout := make(chan error, 1)
-			go func() { <-start; _, err := svc.PayOrder(ctx, buyer.ID, "task004-race", o.ID); payment <- err }()
-			go func() { <-start; timeout <- svc.HandleOrderTimeout(ctx, o.ID) }()
+			background.Add(2)
+			go func() {
+				defer background.Done()
+				<-start
+				_, err := svc.PayOrder(ctx, buyer.ID, "task004-race", o.ID)
+				payment <- err
+			}()
+			go func() { defer background.Done(); <-start; timeout <- svc.HandleOrderTimeout(ctx, o.ID) }()
 			close(start)
 			var paymentErr error
 			Eventually(payment, 5*time.Second).Should(Receive(&paymentErr))
@@ -806,3 +799,18 @@ var _ = Describe("TASK-004 Outbox", func() {
 	)
 
 })
+
+// 故障测试可能已关闭原通道，使用独立连接回收当前用例的专属队列。
+func deleteTestQueues(cfg config.OrderMQConfig) {
+	GinkgoHelper()
+	admin, err := amqp.Dial(testRabbitMQURL)
+	Expect(err).NotTo(HaveOccurred())
+	defer admin.Close()
+	ch, err := admin.Channel()
+	Expect(err).NotTo(HaveOccurred())
+	for _, name := range []string{cfg.DelayQueue, cfg.ConsumerQueue} {
+		_, err = ch.QueueDelete(name, false, false, false)
+		Expect(err).NotTo(HaveOccurred())
+	}
+	Expect(ch.ExchangeDelete(cfg.Exchange, false, false)).To(Succeed())
+}

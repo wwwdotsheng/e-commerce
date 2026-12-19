@@ -217,17 +217,6 @@ var _ = Describe("订单退款（异步受理）", func() {
 		sellerToken = login(seller.Email)
 	})
 
-	AfterEach(func() {
-		Expect(testDB.Exec("DELETE FROM refund_jobs WHERE refund_id IN (SELECT id FROM refunds WHERE buyer_id = ?)", buyer.ID).Error).To(Succeed())
-		Expect(testDB.Exec("DELETE FROM refunds WHERE buyer_id = ?", buyer.ID).Error).To(Succeed())
-		Expect(testDB.Where("user_id = ? OR seller_id = ?", buyer.ID, seller.ID).Delete(&model.Order{}).Error).To(Succeed())
-		Expect(testDB.Where("product_id = ?", product.ID).Delete(&model.StockChangeLog{}).Error).To(Succeed())
-		Expect(testDB.Where("id = ?", product.ID).Delete(&model.Product{}).Error).To(Succeed())
-		Expect(testDB.Where("user_id IN ?", []uuid.UUID{buyer.ID, seller.ID}).Delete(&model.WalletLog{}).Error).To(Succeed())
-		Expect(testDB.Where("user_id IN ?", []uuid.UUID{buyer.ID, seller.ID}).Delete(&model.UserWallet{}).Error).To(Succeed())
-		Expect(testDB.Unscoped().Where("id IN ?", []uuid.UUID{buyer.ID, seller.ID}).Delete(&model.User{}).Error).To(Succeed())
-	})
-
 	It("申请只落库：退款 pending、任务 transfer_refund、订单仍已支付", func() {
 		o := createPaidOrder(1)
 
