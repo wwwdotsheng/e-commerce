@@ -3,6 +3,11 @@ paths:
     post:
       tags: [订单]
       summary: 创建订单
+      description: |
+        订单、库存扣减、优惠券占用及超时关单事件在同一事务中提交；提交成功即返回成功。
+        MQ 暂时不可用不影响已提交订单的成功响应，后台持续恢复，到支付截止时间后尝试关单。
+        相同账号、幂等键和参数重试返回成功，不重复扣库存、占券或创建事件，也不延长支付截止时间。
+        同一幂等键更换账号或参数返回 A00101。
       operationId: CreateOrder
       security:
         - AccessTokenAuth: []
@@ -15,9 +20,9 @@ paths:
       responses:
         '200':
           description: |
-            00000 下单成功
+            000000 下单成功
             特有错误：A04101 库存不足、A05100 商品 ID 不存在
-            注意：幂等键重复时不返回错误，视为成功
+            注意：同账号、同参数的幂等重试视为成功；复用键但更换账号或参数返回 A00101
           content:
             application/json:
               schema:

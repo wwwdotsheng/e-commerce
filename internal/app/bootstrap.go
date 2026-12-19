@@ -213,16 +213,12 @@ func Run(ctx context.Context, config config.AppConfig) error {
 		return fmt.Errorf("Redis 初始化失败: %w", err)
 	}
 
-	mqCh, mqCleanup, err := mq.InitMq(ctx, logger, mq.Config{
+	mqConfig := mq.Config{
 		User:     config.RabbitMQ.User,
 		Password: config.RabbitMQ.Password,
 		Host:     config.RabbitMQ.Host,
 		Port:     config.RabbitMQ.Port,
-	})
-	if err != nil {
-		return fmt.Errorf("RabbitMQ 初始化失败: %w", err)
 	}
-	defer mqCleanup()
 
 	walletRepo := wallet.NewRepository(db, rdb)
 
@@ -272,10 +268,7 @@ func Run(ctx context.Context, config config.AppConfig) error {
 		}()
 	}
 
-	orderRepo := order.NewRepository(db, mqCh, &config.OrderMQ)
-	if err := orderRepo.SetupMQ(&config.OrderMQ); err != nil {
-		return fmt.Errorf("初始化 order MQ 失败: %w", err)
-	}
+	orderRepo := order.NewRepository(db, nil, &config.OrderMQ)
 	couponRepo := coupon.NewRepository(db)
 	businessLocation, err := config.BusinessLocation()
 	if err != nil {
@@ -285,13 +278,21 @@ func Run(ctx context.Context, config config.AppConfig) error {
 	couponH := coupon.NewHandler(couponSvc)
 
 	orderSvc := order.NewService(db, orderRepo, productRepo, couponRepo, walletRepo, orderMetrics)
-	refundWorker := order.NewRefundWorker(orderRepo, couponRepo)
-	go refundWorker.Run(ctx)
-
 	orderMqHandler := order.NewMqHandler(orderSvc)
-	if err := orderMqHandler.ListenTimeout(ctx, mqCh, config.OrderMQ.ConsumerQueue); err != nil {
+	workerCtx, stopWorkers := context.WithCancel(ctx)
+	defer stopWorkers()
+	if err := orderMqHandler.StartTimeoutConsumer(workerCtx, mqConfig, config.OrderMQ); err != nil {
 		return fmt.Errorf("启动订单消费者失败: %w", err)
 	}
+	timeoutPublisher := order.NewTimeoutPublisher(mqConfig, config.OrderMQ.ConsumerQueue)
+	defer func() {
+		stopWorkers()
+		timeoutPublisher.Close()
+	}()
+	timeoutWorker := order.NewTimeoutWorker(orderRepo, timeoutPublisher, orderMetrics)
+	go timeoutWorker.Run(workerCtx)
+	refundWorker := order.NewRefundWorker(orderRepo, couponRepo)
+	go refundWorker.Run(workerCtx)
 
 	r, err := SetupRouter(&config, authSvc, userSvc, walletSvc, productSvc, orderSvc, couponH, logger, &mp)
 	if err != nil {
@@ -301,7 +302,7 @@ func Run(ctx context.Context, config config.AppConfig) error {
 	// 注入 DB/Redis/MQ 用于健康检查
 	healthDB = db
 	healthRDB = rdb
-	healthMQCh = mqCh
+	healthMQReady = orderMqHandler.Ready
 
 	addr := fmt.Sprintf("0.0.0.0:%d", config.App.Port)
 	if config.App.SSL {

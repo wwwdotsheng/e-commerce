@@ -2,9 +2,11 @@ package order
 
 import (
 	"context"
+	"e-commerce/internal/config"
 	"e-commerce/pkg/clog"
-	"errors"
+	"e-commerce/pkg/mq"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +22,90 @@ type timeoutProcessor interface {
 type MqHandler struct {
 	svc        timeoutProcessor
 	retryDelay time.Duration
+	ready      atomic.Bool
+}
+
+// StartTimeoutConsumer preserves fail-fast startup, then recreates its owned
+// connection, topology and subscription after any channel/connection loss.
+func (h *MqHandler) StartTimeoutConsumer(ctx context.Context, connectionConfig mq.Config, cfg config.OrderMQConfig) error {
+	session, msgs, err := h.openConsumer(ctx, connectionConfig, cfg)
+	if err != nil {
+		return err
+	}
+	h.ready.Store(true)
+	go func() {
+		defer func() { h.ready.Store(false) }()
+		defer func() { session.Close() }()
+		for {
+			stop := session.InterruptOnCancel(ctx)
+			h.consume(ctx, msgs)
+			stop()
+			h.ready.Store(false)
+			session.Close()
+			if ctx.Err() != nil {
+				return
+			}
+			for {
+				timer := time.NewTimer(time.Second)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				session, msgs, err = h.openConsumer(ctx, connectionConfig, cfg)
+				if err == nil {
+					h.ready.Store(true)
+					clog.L(ctx).Info("订单超时消费者已重新订阅")
+					break
+				}
+				clog.L(ctx).Error("订单超时消费者重连失败", zap.Error(err))
+			}
+		}
+	}()
+	return nil
+}
+
+func (h *MqHandler) Ready() bool { return h.ready.Load() }
+
+func (h *MqHandler) openConsumer(ctx context.Context, connectionConfig mq.Config, cfg config.OrderMQConfig) (*mq.Session, <-chan amqp.Delivery, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeoutPublishWait)
+	defer cancel()
+	session, err := mq.OpenSession(ctx, connectionConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	stop := session.InterruptOnCancel(ctx)
+	defer stop()
+	if err = setupOrderMQ(session.Channel, &cfg); err == nil {
+		err = session.Channel.Qos(20, 0, false)
+	}
+	var msgs <-chan amqp.Delivery
+	if err == nil {
+		msgs, err = session.Channel.Consume(cfg.ConsumerQueue, "", false, false, false, false, nil)
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		session.Close()
+		return nil, nil, err
+	}
+	return session, msgs, nil
+}
+
+func (h *MqHandler) consume(ctx context.Context, msgs <-chan amqp.Delivery) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case delivery, ok := <-msgs:
+			if !ok {
+				return
+			}
+			h.handleSingleMessage(ctx, delivery)
+		}
+	}
 }
 
 func NewMqHandler(svc timeoutProcessor) *MqHandler {
@@ -88,7 +174,9 @@ func (h *MqHandler) handleSingleMessage(ctx context.Context, d amqp.Delivery) {
 			_ = d.Nack(false, true)
 			return
 		}
-		err = h.svc.HandleOrderTimeout(ctx, orderID)
+		processCtx, cancel := context.WithTimeout(ctx, timeoutDBWait)
+		err = h.svc.HandleOrderTimeout(processCtx, orderID)
+		cancel()
 		if err == nil {
 			if ackErr := d.Ack(false); ackErr != nil {
 				logger.Error("ack timeout delivery failed", zap.Error(ackErr))
@@ -101,10 +189,7 @@ func (h *MqHandler) handleSingleMessage(ctx context.Context, d amqp.Delivery) {
 		}
 		if attempt == maxRetries {
 			logger.Error("timeout delivery exhausted retries", zap.String("order_id", orderID.String()), zap.Int("retries", maxRetries), zap.Error(err))
-			if errors.Is(err, errOrderTimeoutRequeueFailed) {
-				_ = d.Nack(false, true)
-				return
-			}
+			// Reject this delivery only. The uncompleted Outbox republishes it.
 			_ = d.Reject(false)
 			return
 		}

@@ -21,7 +21,6 @@ const (
 	orderCreateErrProductNotFound   OrderCreateErrCode = "product_not_found"
 	orderCreateErrStockInsufficient OrderCreateErrCode = "stock_insufficient"
 	orderCreateErrCoupon            OrderCreateErrCode = "coupon_error"
-	orderCreateErrTimeoutSchedule   OrderCreateErrCode = "timeout_schedule_failed"
 	orderCreateErrInternal          OrderCreateErrCode = "internal"
 )
 
@@ -54,9 +53,12 @@ const (
 )
 
 type Metrics struct {
-	OrderCreateCounter  metric.Int64Counter
-	OrderTimeoutCounter metric.Int64Counter
-	OrderPaymentCounter metric.Int64Counter
+	OrderCreateCounter    metric.Int64Counter
+	OrderTimeoutCounter   metric.Int64Counter
+	OrderPaymentCounter   metric.Int64Counter
+	TimeoutPublishCounter metric.Int64Counter
+	TimeoutOutboxOverdue  metric.Int64Gauge
+	TimeoutOutboxOldest   metric.Float64Gauge
 }
 
 func NewMetrics(meter metric.Meter) (*Metrics, error) {
@@ -84,11 +86,30 @@ func NewMetrics(meter metric.Meter) (*Metrics, error) {
 		return nil, err
 	}
 
+	publishCounter, err := meter.Int64Counter("order_timeout_publish_total", metric.WithDescription("Timeout publish attempts by confirmation status"))
+	if err != nil {
+		return nil, err
+	}
+	overdueGauge, err := meter.Int64Gauge("order_timeout_outbox_overdue", metric.WithDescription("Unfinished overdue timeout events on this database"))
+	if err != nil {
+		return nil, err
+	}
+	oldestGauge, err := meter.Float64Gauge("order_timeout_outbox_oldest_seconds", metric.WithUnit("s"))
+	if err != nil {
+		return nil, err
+	}
 	return &Metrics{
-		OrderCreateCounter:  createCounter,
-		OrderTimeoutCounter: timeoutCounter,
-		OrderPaymentCounter: paymentCounter,
+		OrderCreateCounter:    createCounter,
+		OrderTimeoutCounter:   timeoutCounter,
+		OrderPaymentCounter:   paymentCounter,
+		TimeoutPublishCounter: publishCounter,
+		TimeoutOutboxOverdue:  overdueGauge,
+		TimeoutOutboxOldest:   oldestGauge,
 	}, nil
+}
+
+func (m *Metrics) AddTimeoutPublishTotal(ctx context.Context, status string) {
+	m.TimeoutPublishCounter.Add(ctx, 1, metric.WithAttributes(attribute.String("status", status)))
 }
 
 func (m *Metrics) AddOrderCreateTotal(ctx context.Context, status OrderCreateStatus, code OrderCreateErrCode) {

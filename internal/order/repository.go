@@ -43,8 +43,10 @@ func NewRepository(db *gorm.DB, mqCh *amqp.Channel, cfg *config.OrderMQConfig) *
 }
 
 func (repo *Repository) SetupMQ(cfg *config.OrderMQConfig) error {
-	mqCh := repo.mqCh
+	return setupOrderMQ(repo.mqCh, cfg)
+}
 
+func setupOrderMQ(mqCh *amqp.Channel, cfg *config.OrderMQConfig) error {
 	err := mqCh.ExchangeDeclare(cfg.Exchange, "direct", true, false, false, false, nil)
 	if err != nil {
 		return fmt.Errorf("failed to declare exchange %s: %w", cfg.Exchange, err)
@@ -89,19 +91,6 @@ func (repo *Repository) CreateOrder(ctx context.Context, order *model.Order) err
 		return fmt.Errorf("failed to create order %s: %w", order.ID, err)
 	}
 	return nil
-}
-
-func (repo *Repository) PublishTimeoutMessage(ctx context.Context, orderID uuid.UUID) error {
-	return repo.mqCh.PublishWithContext(ctx,
-		"",
-		repo.mqCfg.DelayQueue,
-		false,
-		false,
-		amqp.Publishing{
-			DeliveryMode: amqp.Persistent,
-			Body:         []byte(orderID.String()),
-		},
-	)
 }
 
 // FindByIdempotencyKey must also validate ownership and payload at the service layer.
@@ -167,12 +156,15 @@ func (repo *Repository) HandleOrderTimeout(ctx context.Context, orderID uuid.UUI
 	if o.Status != model.OrderStatusProcessing {
 		return nil, nil
 	}
-	// 消息可能因为队列 TTL 与 payment_deadline 不同步而提前到达；
-	// 截止时间没到就不能关单，由 service 重新投递消息。
-	if time.Now().Before(o.PaymentDeadline) {
+	now, err := repo.DatabaseNow(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Early deliveries rearm the persisted event; they never close the order.
+	if now.Before(o.PaymentDeadline) {
 		return &o, errOrderTimeoutNotDue
 	}
-	closedAt := time.Now()
+	closedAt := now
 	closeReason := model.OrderCloseReasonPaymentTimeout
 	result := repo.GetDB(ctx).Model(&model.Order{}).
 		Where("id = ? AND status = ?", orderID, model.OrderStatusProcessing).

@@ -6,15 +6,14 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/go-redis/redis/v8"
 	"gorm.io/gorm"
 )
 
 var (
-	healthDB   *gorm.DB
-	healthRDB  *redis.Client
-	healthMQCh *amqp.Channel
+	healthDB      *gorm.DB
+	healthRDB     *redis.Client
+	healthMQReady func() bool
 )
 
 // HealthHandler 存活检查（K8s liveness probe）
@@ -50,7 +49,7 @@ func ReadyHandler(c *gin.Context) {
 		checks["redis"] = "not_initialized"
 	}
 
-	if healthMQCh != nil && !healthMQCh.IsClosed() {
+	if healthMQReady != nil && healthMQReady() {
 		checks["rabbitmq"] = "ok"
 	} else {
 		checks["rabbitmq"] = "unhealthy"

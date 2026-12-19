@@ -10,7 +10,6 @@
 - [TASK-007 修复发券失败后模板库存未回滚](active/TASK-007-coupon-grant-atomicity.md)。已完成，测试验收 PASS，人工最终验收通过（2026-11-27），待归档决定；旧版 1 项预期失败，修复版定向测试 2 项通过，此前普通与 Race 各 20 项通过；每人限领并发不在范围内。
 - [TASK-008 修复商品搜索回查结果缺失时切片越界](active/TASK-008-product-search-result-bounds.md)。P1，待回归测试及修复。
 - [TASK-003 复现订单提交成功但超时消息发送失败](active/TASK-003-order-timeout-publish-failure.md)。当前任务，待 Tester Agent 复现。
-- [TASK-004 Outbox 与订单超时关单](active/TASK-004-order-timeout-outbox.md)。实现完成，待 Tester Agent 独立验收。
 - [TASK-005 Vue 3 电商管理后台前端](active/TASK-005-frontend-console.md)。实现完成，已构建并部署测试 Kubernetes；`npm run typecheck`/`build` 通过；真实后端业务 E2E 待验收；未修改后端代码。
 - [TASK-006 Git 分支整理](active/TASK-006-git-branch-cleanup.md)。已完成批准的小范围本地整理；后续功能隔离及远端清理尚未执行。
 
@@ -21,6 +20,7 @@
 
 ## 历史任务
 
+- [TASK-004 Outbox 与订单超时关单](archive/TASK-004-order-timeout-outbox.md)。已完成，独立测试及人工最终验收通过（2026-11-27）；专项普通及 Race 各 23 项通过，相关集成 Race 回归 63 项通过，包 Race 与 go vet 通过。已归档（2026-11-27）。
 - [TASK-001 站内钱包订单退款原路退回](active/TASK-001-wallet-refund.md)，已完成，待归档决定。
 
 已完成且经人工确认保留的任务归档到 `docs/tasks/archive/`。任务文件保留原有验收记录和交付结果。
