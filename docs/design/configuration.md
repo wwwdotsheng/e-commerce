@@ -25,7 +25,7 @@ AppEnv / app.env / APP_APP_ENV 已移除；旧名称出现时会明确报错，�
 |---|---|---|
 | otel.enabled | false | 是否启用链路和指标导出 |
 | elasticsearch.enabled | false | 是否初始化并使用搜索依赖 |
-| app.print_config | false | 打印脱敏配置，永远不打印密码和 JWT Secret |
+| app.print_config | false | 打印经脱敏处理的配置，隐藏密码及兼容字段 `auth.token_secret` |
 | app.expose_dev_msg | false | 响应是否包含内部错误详情 |
 | app.ssl | false | HTTP 服务是否使用证书 |
 | app.gin_mode | release | Gin 的日志/调试模式，不代表部署环境 |
@@ -59,7 +59,7 @@ app.business_time_zone 用于解释请求里不带时区的“本地墙上时间
 
 需要 Docker Compose 2.24+（支持可选 env_file）和 Docker。
 
-1. 将 .env.example 复制为 .env；将 JWT 示例值替换为随机签名密钥。
+1. 将 [`.env.example`](../../.env.example) 复制为 `.env`。Compose 插值要求 `APP_AUTH_TOKEN_SECRET` 非空。该兼容字段不参与当前令牌生成或验证，认证使用 [Redis 会话](../dependency-map.md)。
 2. 填写数据库和 RabbitMQ 密码；同一变量分别注入应用和对应依赖容器。
 3. 先启动 PostgreSQL，再按[数据库迁移](#数据库迁移)执行迁移。
 4. 执行 docker compose up -d --build --wait。
@@ -89,8 +89,9 @@ profiles 只控制是否启动功能依赖；具体应用行为仍由配置开�
 
 ## 直接运行
 
-APP_DATABASE_PASSWORD=... APP_RABBITMQ_PASSWORD=... APP_AUTH_TOKEN_SECRET=... \
-go run ./cmd -c configs/config.yaml
+```bash
+APP_DATABASE_PASSWORD=... APP_RABBITMQ_PASSWORD=... go run ./cmd -c configs/config.yaml
+```
 
 或显式读取本地凭据文件：
 
@@ -102,8 +103,9 @@ go run ./cmd -c configs/config.yaml -dotenv .env
 
 Docker Compose 使用 configs/config.yaml；Kubernetes 不挂载或读取应用 YAML 配置文件。
 k8s/app/configmap.yaml 将普通配置逐项写成 APP_* 键，Deployment 通过 envFrom 注入。
-敏感密码和 JWT 签名密钥继续从 Secret 引用，映射为 APP_DATABASE_PASSWORD、
-APP_REDIS_PASSWORD、APP_RABBITMQ_PASSWORD、APP_AUTH_TOKEN_SECRET。
+[Deployment](../../k8s/app/deployment.yaml) 仍从 Secret 引用 `APP_DATABASE_PASSWORD`、
+`APP_REDIS_PASSWORD`、`APP_RABBITMQ_PASSWORD` 以及兼容字段 `APP_AUTH_TOKEN_SECRET`。
+当前[认证服务](../../internal/auth/service.go)生成随机令牌并校验服务端会话，不使用该字段签名。
 
 例如 app.gin_mode 对应 APP_APP_GIN_MODE，database.host 对应
 APP_DATABASE_HOST。Secret 内部 key 可以继续使用 POSTGRES_PASSWORD 等名称；
@@ -128,7 +130,7 @@ IMAGE_REPOSITORY=你的测试镜像前缀 bash scripts/test-integration.sh
 Compose 验证使用独立项目、随机主机端口和独立命名卷，不操作现有容器的数据。
 Kubernetes 验收继续由 product 的自动发布流水线执行。
 
-## 本次验证（2026-10-12）
+## 历史验证记录（2026-10-12）
 
 - 配置单元测试、MQ 单元测试、go vet 与 race：通过。
 - 全部 79 个集成用例：通过，开启乱序与 race。

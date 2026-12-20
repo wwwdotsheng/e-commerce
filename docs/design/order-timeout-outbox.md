@@ -1,6 +1,6 @@
 # 订单超时关单与 Outbox 设计
 
-状态为已批准实施、待独立验证。业务验收见[订单创建与超时关单恢复](../requirements/order-timeout.md)，实施进度见 [TASK-004](../tasks/archive/TASK-004-order-timeout-outbox.md)。
+本方案已在当前基线实现。[TASK-004 归档记录](../tasks/archive/TASK-004-order-timeout-outbox.md)记载 2026-11-27 完成独立测试和人工验收。验收适用当时的版本与范围。业务规则见[订单创建与超时关单恢复](../requirements/order-timeout.md)，当前消息路径见[依赖关系](../dependency-map.md)。
 
 ## 1. 目标与现状
 

@@ -1,4 +1,6 @@
-# 余额支付审计
+# 余额支付审计（历史记录）
+
+> 以下结论针对 `ae75d76`。当前基线已在[充值校验](../../internal/wallet/service.go)中保留 `order:` 前缀，并在[支付服务](../../internal/order/service.go)中把历史流水冲突映射为 `A05104`。保留下文用于追溯当时的审计结论，当前行为见[支付规则](../requirements/order-payment.md)。
 
 审计对象：`feat/order-payment` @ `ae75d76`（支付实现 `9837010`），只读审计，未修改任何业务代码。
 关注：`POST /api/v1/order/:id/pay`（`internal/order/service.go:238-301`）。

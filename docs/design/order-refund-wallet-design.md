@@ -1,6 +1,6 @@
 # 站内钱包全额退款设计（任务 #1）
 
-本文定义站内钱包全额退款。业务规则见[订单退款 Spec](../requirements/order-refund.md)。
+当前基线采用下文方案 B。入口见[申请服务](../../internal/order/refund_service.go)和[退款 Worker](../../internal/order/refund_worker.go)，业务规则见[订单退款](../requirements/order-refund.md)。
 
 ## 1. 范围
 
